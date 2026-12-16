@@ -1,6 +1,7 @@
 const DOSSIER_VERSION = 'v4-rich-context-dossier-2026-10-29.1';
 const { buildCommentEvidence } = require('../utils/commentEvidence');
 const { focusedOutcome } = require('./matchOutcome');
+const { isDismissalType } = require('../utils/dismissals');
 
 function toArray(value) { return Array.isArray(value) ? value : []; }
 
@@ -117,7 +118,7 @@ function buildNonScoringContext(match) {
       });
     } else if (type === 'yellowcard') {
       yellowCards.push({ ...base, reason: event.info || null });
-    } else if (type === 'redcard' || type === 'yellowredcard' || type === 'yellow_red_card') {
+    } else if (isDismissalType(event.type)) {
       dismissals.push({ ...base, dismissal_type: type, reason: event.info || null });
     }
   }
@@ -128,7 +129,7 @@ function buildNonScoringContext(match) {
     dismissals,
     use_rules: {
       substitutions: 'Use only when a substitution is relevant to a later verified event or clearly adds match context. Do not infer it caused that event.',
-      discipline: 'Use a dismissal or card only when its timing or direct match consequence is factual and materially helps explain the match. Do not claim it changed the game without supporting evidence.',
+      discipline: 'Acknowledge every confirmed dismissal in the main match narrative, identifying the player, team and timing where known. Do not infer the team played with fewer players or claim a dismissal changed the game without supporting evidence.',
       comments: 'Raw provider comments are excluded because they may be duplicated, mistimed, or contradictory.'
     }
   };

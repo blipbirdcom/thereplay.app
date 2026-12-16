@@ -227,6 +227,16 @@ review. Batch processing is not enabled. Score validation allows winner-first
 and club-perspective scores and does not demand a literal score where prose
 already describes the result; explicit contradictory final scores still repair.
 
+Confirmed dismissals are passed to both V4 interpretation and the writer, which
+is instructed to include them in the main narrative without inventing their
+effect. A best-effort name-and-wording check requests at most one correction if
+it cannot find a dismissal there. If that check still fails, the validated report
+can be published; a warning is logged and recorded in the generation trace (and
+shown in the staging draft evidence panel). The check is heuristic, so warnings
+need editorial review and are not proof that the report omitted an event.
+Correction calls may add latency and provider usage. Existing hard validation
+errors still stop generation if they cannot be corrected.
+
 ## Creator commentary pilot
 
 Creator commentary is an experimental, super-admin-only pilot and is disabled

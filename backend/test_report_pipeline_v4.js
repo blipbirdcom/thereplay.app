@@ -10,7 +10,7 @@ const creatorEvidenceService = require('./services/creatorReportEvidence');
 
 afterEach(() => mock.restoreAll());
 
-function loadPipeline({ tweets = [], usableTweets = [], creatorEvidence = [], creatorQuote = null, prepareError, writerError } = {}) {
+function loadPipeline({ tweets = [], usableTweets = [], creatorEvidence = [], creatorQuote = null, prepareError, writerError, coverageWarnings = [] } = {}) {
   const snapshots = [];
   let writtenDossier;
   let interpretedComments;
@@ -41,6 +41,7 @@ function loadPipeline({ tweets = [], usableTweets = [], creatorEvidence = [], cr
   mock.method(writer, 'writeMatchReportV4', async ({ trace, dossier }) => {
     writtenDossier = dossier;
     trace.requests.push({ kind: 'initial', usage: { input_tokens: 100, output_tokens: 25, cache_read_input_tokens: 200 } });
+    trace.coverage_warnings = coverageWarnings;
     if (writerError) throw writerError;
     return { meta: { writer_provider: 'claude' }, summary_paragraphs: ['Match story', 'Conclusion'], creator_quote: creatorQuote };
   });
@@ -58,6 +59,16 @@ function loadPipeline({ tweets = [], usableTweets = [], creatorEvidence = [], cr
     }
   };
 }
+
+test('dismissal coverage warnings persist in the generation trace for admin review', async () => {
+  const loaded = loadPipeline({ coverageWarnings: ['Check dismissal in the main summary.'] });
+  try {
+    await loaded.generate({ matchId: 123, teamSlug: 'home' });
+    const saved = loaded.snapshots.at(-1);
+    assert.deepEqual(saved.validation.warnings, ['Check dismissal in the main summary.']);
+    assert.deepEqual(saved.run2.coverage_warnings, ['Check dismissal in the main summary.']);
+  } finally { loaded.restore(); }
+});
 
 test('creator evidence reaches the writer, adds an exact attributed quote and records possible sources', async () => {
   const creatorEvidence = [

@@ -6,7 +6,7 @@ const writerStyle = loadContext('writer-style.md');
 const writerOutput = loadContext('writer-output.md');
 const creatorRules = loadContext('creator-evidence.md');
 
-const WRITER_VERSION = 'v4-creator-context-writer-2026-12-05.2';
+const WRITER_VERSION = 'v4-dismissal-coverage-2026-12-12.1';
 
 function toArray(value) { return Array.isArray(value) ? value : []; }
 
@@ -99,6 +99,30 @@ function validateReport(report, dossier) {
   return [...issues];
 }
 
+function dismissalCoverageIssues(report, dossier) {
+  const paragraphs = toArray(report.summary_paragraphs)
+    .filter(text => typeof text === 'string')
+    .map(text => text.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase());
+  const dismissalLanguage = /\b(?:sent off|sending off|dismiss(?:ed|al)|red[ -]card(?:ed)?|saw red|shown red|second yellow|second (?:booking|caution)|booked twice|two yellow cards|two bookings|marching orders)\b/;
+  return toArray(dossier.verified_match_context?.non_scoring_events?.dismissals).flatMap(event => {
+    const name = String(event.player || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+    const surname = name.split(/\s+/).pop();
+    const escaped = surname?.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const namePattern = escaped && new RegExp(`(?:^|[^a-z])${escaped}(?=$|[^a-z])`);
+    const covered = namePattern && paragraphs.some(paragraph => namePattern.test(paragraph) && dismissalLanguage.test(paragraph));
+    if (covered) return [];
+    const identity = event.player || `${event.side || 'unknown'} team player`;
+    const minute = event.minute == null ? '' : ` (${event.minute}${event.extra_minute ? `+${event.extra_minute}` : ''}')`;
+    return [`Check that ${identity}'s dismissal${minute} is clearly described in the main summary paragraphs.`];
+  });
+}
+
+function validReportShape(report) {
+  return report && typeof report.headline === 'string' && report.headline.trim() &&
+    Array.isArray(report.summary_paragraphs) && report.summary_paragraphs.length > 0 &&
+    report.summary_paragraphs.every(paragraph => typeof paragraph === 'string' && paragraph.trim());
+}
+
 async function repairReport({ report, issues, dossier, provider, model, trace }) {
   const repairPrompt = `
 Correct this draft report using only the dossier. Preserve correct material and the exact JSON shape.
@@ -148,11 +172,32 @@ async function writeMatchReportV4WithProvider({ dossier, trace, writerProvider }
   const text = await completeReport({ provider, model, systemPrompt, prompt, cacheableInstructions, trace, temperature: 0.35, maxTokens: 2200, openaiOptions: completionTokenOptions(model, 2200, 0.35) });
   let report = JSON.parse(text || '{}');
   let issues = validateReport(report, dossier);
-  if (issues.length > 0) {
-    report = await repairReport({ report, issues, dossier, provider, model, trace });
-    issues = validateReport(report, dossier);
+  let coverageIssues = dismissalCoverageIssues(report, dossier);
+  if (issues.length > 0 || coverageIssues.length > 0) {
+    const original = report;
+    try {
+      const repaired = await repairReport({ report, issues: [...issues, ...coverageIssues], dossier, provider, model, trace });
+      const repairedIssues = validReportShape(repaired) ? validateReport(repaired, dossier) : ['Correction returned an incomplete report.'];
+      if (repairedIssues.length && !issues.length) {
+        console.error('[report-coverage] Correction introduced validation errors; retaining the original validated report:', repairedIssues.join(' '));
+        if (trace) trace.coverage_warnings = [`Dismissal correction rejected: ${repairedIssues.join(' ')}`];
+      } else {
+        report = repaired;
+        issues = repairedIssues;
+      }
+    } catch (error) {
+      if (issues.length) throw error;
+      console.error('[report-coverage] Dismissal correction failed; retaining the original validated report:', error.message);
+      if (trace) trace.coverage_warnings = [`Dismissal correction failed: ${error.message}`];
+      report = original;
+    }
+    coverageIssues = dismissalCoverageIssues(report, dossier);
   }
   if (issues.length) throw new Error(`V4 report validation failed: ${issues.join(' ')}`);
+  if (coverageIssues.length) {
+    console.warn('[report-coverage] Dismissal coverage requires review:', coverageIssues.join(' '));
+    if (trace) trace.coverage_warnings = [...toArray(trace.coverage_warnings), ...coverageIssues];
+  }
   const reporterIds = new Set(dossier.supported_observations.reporter_facts.map(item => item.source_id));
   report.used_social_source_ids = toArray(report.used_social_source_ids).filter(id => reporterIds.has(String(id))).map(String);
   report.player_of_the_match = report.player_of_the_match || { player: dossier.supported_observations.potm.player || 'TBD', reason: dossier.supported_observations.potm.supplied_reason || 'No supported reason available.' };
@@ -165,4 +210,4 @@ async function writeMatchReportV4({ dossier, trace = null, writerProvider = 'cla
   return writeMatchReportV4WithProvider({ dossier, trace, writerProvider });
 }
 
-module.exports = { writeMatchReportV4, validateReport, WRITER_VERSION };
+module.exports = { writeMatchReportV4, validateReport, dismissalCoverageIssues, WRITER_VERSION };

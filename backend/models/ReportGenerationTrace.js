@@ -13,6 +13,7 @@ const RunTraceSchema = new mongoose.Schema({
   repair_prompt: { type: String },
   output: { type: mongoose.Schema.Types.Mixed },
   requests: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  coverage_warnings: { type: [String], default: [] },
   error: { type: String }
 }, { _id: false });
 

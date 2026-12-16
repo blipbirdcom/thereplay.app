@@ -4,11 +4,12 @@
 const { client } = require('../utils/openai');
 const { recordReportRequest } = require('./reportUsage');
 const { getMatchDecision, focusedOutcome } = require('./matchOutcome');
+const { isDismissalType } = require('../utils/dismissals');
 const { loadContext, renderContext } = require('./reportContext');
 const interpretationTask = loadContext('interpretation-task.md');
 const interpretationOutput = loadContext('interpretation-output.md');
 
-const RUN1_PROMPT_VERSION = 'run1-creator-context-2026-12-04.1';
+const RUN1_PROMPT_VERSION = 'run1-dismissal-evidence-2026-12-12.1';
 
 // Translate the backend-computed odds consensus (models/Match.js `odds`) into evidence
 // relative to the focused team. Never passes raw per-bookmaker rows to the model.
@@ -116,10 +117,11 @@ async function interpretMatch({
     },
     timeline: events
       .filter(e => {
+        if (e.rescinded === true) return false;
         const eventType = (e.type || '').toLowerCase().replace(/[\s-]/g, '_');
-        return ['goal', 'owngoal', 'own_goal', 'penalty', 'penalty_goal', 'yellowcard', 'redcard', 'substitution'].includes(eventType);
+        return isDismissalType(e.type) || ['goal', 'owngoal', 'own_goal', 'penalty', 'penalty_goal', 'yellowcard', 'substitution'].includes(eventType);
       })
-      .slice(0, 50)
+      .filter((event, index) => index < 50 || isDismissalType(event.type))
       .map(e => ({
         event_id: e.id || null,
         minute: e.minute,

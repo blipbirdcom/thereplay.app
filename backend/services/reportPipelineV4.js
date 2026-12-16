@@ -50,6 +50,7 @@ async function generateReportPipelineV4({ matchId, teamSlug, options = {} }) {
     if (options.assertOwnership) await options.assertOwnership();
     activeRun = trace.run2;
     const report = await writeMatchReportV4({ dossier, trace: trace.run2, writerProvider: options.writerProvider || 'claude' });
+    trace.validation.warnings.push(...(trace.run2.coverage_warnings || []));
     try {
       applyCreatorQuote(report, creatorEvidence);
     } catch (error) {

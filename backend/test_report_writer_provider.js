@@ -44,6 +44,141 @@ test('Run 1 uses creator context, rejects unknown creator IDs and never sends re
   assert.deepEqual(result.creator_observations.map(item => item.source_id), ['one']);
 });
 
+test('interpreter retains both teams dismissal variants, even beyond the 50-event limit', async () => {
+  mock.method(client.chat.completions, 'create', async () => ({
+    choices: [{ message: { content: '{}' } }]
+  }));
+  const trace = {};
+  const events = [
+    { type: 'YELLOWREDCARD', player_name: 'Away Player', team: 'away' },
+    { type: 'RED_CARD', player_name: 'Home Player', team: 'home' },
+    { type: 'redcard', player_name: 'Rescinded', rescinded: true },
+    ...Array.from({ length: 50 }, (_, index) => ({ type: 'YELLOWCARD', player_name: `Player ${index}` })),
+    { type: 'SECOND_YELLOW', player_name: 'Late Player', team: 'away' }
+  ];
+  await interpretMatch({ match: { score: { home: 0, away: 0 }, events }, teamFocus: 'Home', teamSide: 'home', trace });
+  const timeline = trace.input_snapshot.timeline;
+  assert.ok(timeline.some(event => event.player === 'Away Player'));
+  assert.ok(timeline.some(event => event.player === 'Home Player'));
+  assert.ok(timeline.some(event => event.player === 'Late Player'));
+  assert.ok(!timeline.some(event => event.player === 'Rescinded'));
+});
+
+test('V4 dossier recognises dismissal variants and excludes rescinded cards', () => {
+  const events = [
+    { type: 'RED_CARD', player_name: 'Home Player', team: 'home', minute: 20 },
+    { type: 'SECOND_YELLOW', player_name: 'Away Player', team: 'away', minute: 50 },
+    { type: 'YELLOWREDCARD', player_name: 'Rescinded', rescinded: true },
+  ];
+  const result = buildEditorialDossierV4({
+    interpretation: {}, authoritativeMatchFacts: facts, teamFocus: 'Home',
+    teamSide: 'home', competitionContext: {}, potm: {}, match: { events }
+  });
+  assert.deepEqual(result.verified_match_context.non_scoring_events.dismissals.map(event => [event.player, event.side]), [
+    ['Home Player', 'home'], ['Away Player', 'away']
+  ]);
+});
+
+test('dismissal coverage checks only the main narrative for each named player', () => {
+  const { dismissalCoverageIssues } = require('./services/matchReportWriterV4');
+  const cards = { ...dossier, verified_match_context: { non_scoring_events: { dismissals: [
+    { player: 'Caspar Jander', side: 'away', minute: 24 },
+    { player: 'José Silva', side: 'home', minute: 73 }
+  ] } } };
+  const base = { ...report, key_moments: ['Jander was sent off.', 'Silva saw red.'] };
+  assert.equal(dismissalCoverageIssues(base, cards).length, 2);
+  assert.equal(dismissalCoverageIssues({ ...base, summary_paragraphs: ['Jander received a second yellow.', 'Silva saw red.'] }, cards).length, 0);
+  assert.equal(dismissalCoverageIssues({ ...base, summary_paragraphs: ['Jander was sent off.'] }, cards).length, 1);
+  assert.equal(dismissalCoverageIssues(base, dossier).length, 0);
+});
+
+test('V4 repairs an omitted dismissal once and keeps correction usage in the trace', async () => {
+  process.env.CLAUDE_API_KEY = 'test-only';
+  const withCard = { ...dossier, verified_match_context: { non_scoring_events: { dismissals: [
+    { player: 'Caspar Jander', side: 'away', minute: 24 }
+  ] } } };
+  const trace = {};
+  let count = 0;
+  const post = mock.method(axios, 'post', async () => ({
+    data: { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(
+      ++count === 1 ? { ...report, key_moments: ['Jander sent off'] }
+        : { ...report, summary_paragraphs: ['Jander was sent off after a second yellow card.'] }
+    ) }] }
+  }));
+  const result = await writeMatchReportV4({ dossier: withCard, trace });
+  assert.equal(post.mock.callCount(), 2);
+  assert.match(result.summary_paragraphs[0], /sent off/);
+  assert.deepEqual(trace.requests.map(request => request.kind), ['initial', 'repair']);
+  assert.match(trace.repair_prompt, /Jander.*dismissal/);
+  assert.deepEqual(trace.coverage_warnings || [], []);
+});
+
+test('unresolved dismissal or a failed coverage-only correction is reported without blocking', async () => {
+  process.env.CLAUDE_API_KEY = 'test-only';
+  const withCard = { ...dossier, verified_match_context: { non_scoring_events: { dismissals: [
+    { player: 'Caspar Jander', side: 'away', minute: 24 }
+  ] } } };
+  let fail = false;
+  let calls = 0;
+  const post = mock.method(axios, 'post', async () => {
+    calls += 1;
+    if (fail && calls === 2) throw new Error('test network error');
+    return { data: { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(report) }] } };
+  });
+  const warn = mock.method(console, 'warn', () => {});
+  const error = mock.method(console, 'error', () => {});
+  let trace = {};
+  await writeMatchReportV4({ dossier: withCard, trace });
+  assert.equal(post.mock.callCount(), 2);
+  assert.match(trace.coverage_warnings[0], /Jander/);
+  assert.equal(warn.mock.callCount(), 1);
+  fail = true;
+  calls = 0;
+  trace = {};
+  const result = await writeMatchReportV4({ dossier: withCard, trace });
+  assert.equal(result.headline, report.headline);
+  assert.equal(calls, 2);
+  assert.match(trace.coverage_warnings[0], /correction failed/i);
+  assert.match(trace.coverage_warnings[1], /Jander/);
+  assert.equal(error.mock.callCount(), 1);
+});
+
+test('a malformed or unsafe dismissal-only repair cannot replace the valid original', async () => {
+  process.env.CLAUDE_API_KEY = 'test-only';
+  const withCard = { ...dossier, verified_match_context: { non_scoring_events: { dismissals: [
+    { player: 'Caspar Jander', side: 'away', minute: 24 }
+  ] } } };
+  let replacement = {};
+  let count = 0;
+  mock.method(axios, 'post', async () => ({
+    data: { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(++count % 2 ? report : replacement) }] }
+  }));
+  mock.method(console, 'warn', () => {});
+  mock.method(console, 'error', () => {});
+  for (const candidate of [{}, { ...report, headline: 'A 3-0 victory', summary_paragraphs: ['Jander was sent off.'] }]) {
+    replacement = candidate;
+    const trace = {};
+    const result = await writeMatchReportV4({ dossier: withCard, trace });
+    assert.equal(result.headline, report.headline);
+    assert.match(trace.coverage_warnings[0], /correction rejected/i);
+    assert.match(trace.coverage_warnings[1], /Jander/);
+  }
+});
+
+test('a failed correction does not bypass existing hard validation errors', async () => {
+  process.env.CLAUDE_API_KEY = 'test-only';
+  const withCard = { ...dossier, verified_match_context: { non_scoring_events: { dismissals: [
+    { player: 'Caspar Jander', side: 'away', minute: 24 }
+  ] } } };
+  let count = 0;
+  mock.method(axios, 'post', async () => {
+    if (++count === 2) throw new Error('test network error');
+    return { data: { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ ...report, headline: 'A 3-0 victory' }) }] } };
+  });
+  await assert.rejects(writeMatchReportV4({ dossier: withCard, trace: {} }), /Claude report request failed/);
+  assert.equal(count, 2);
+});
+
 test('Claude schema permits optional creator quotes and writer receives creator guidance', async () => {
   process.env.CLAUDE_API_KEY = 'test-only';
   const quote = { source_id: 'one', quote: 'cross reached the striker', after_paragraph: 0 };
