@@ -202,7 +202,9 @@ Matches finishing after extra time (`AET`) or penalties (`FT_PEN`/`FTP`) count a
 finished for the instant trigger, missing-report monitors, the backup sweep and
 the webhook. Shootout kicks are excluded from the goal ledger; the shootout
 score and winner are passed as authoritative facts, so a level score settled on
-penalties is reported as a win or loss on penalties rather than a draw.
+penalties is reported as a win or loss on penalties rather than a draw. Scored
+penalties during the match count toward score reconciliation; missed and
+rescinded penalties do not.
 
 Generation traces record `trigger`, `forced`, and `published_at` (after saving).
 Each run's `requests` records initial/repair calls, provider, model, response ID,

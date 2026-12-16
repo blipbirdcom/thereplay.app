@@ -264,13 +264,10 @@ function validateAuthoritativeMatchData(match) {
 
   const goalEvents = (match.events || []).filter(event => {
     const type = String(event.type || '').toLowerCase().replace(/[\s-]/g, '_');
-    return ['goal', 'owngoal', 'own_goal'].includes(type) && event.rescinded !== true;
+    return ['goal', 'owngoal', 'own_goal', 'penalty', 'penalty_goal'].includes(type) && event.rescinded !== true;
   });
 
-  const scoringEvents = (match.events || []).filter(event => {
-    const type = String(event.type || '').toLowerCase().replace(/[\s-]/g, '_');
-    return ['goal', 'owngoal', 'own_goal', 'penalty', 'penalty_goal'].includes(type) && event.rescinded !== true;
-  }).map((event, index) => {
+  const scoringEvents = goalEvents.map((event, index) => {
     const type = String(event.type || '').toLowerCase().replace(/[\s-]/g, '_');
     const player = event.player_name || event.player;
     const minute = Number(event.minute);
@@ -321,7 +318,7 @@ function validateAuthoritativeMatchData(match) {
     }
 
     const type = String(event.type || '').toLowerCase().replace(/[\s-]/g, '_');
-    const goalSide = type === 'goal' || event.participant_id != null ? side : (side === 'home' ? 'away' : 'home');
+    const goalSide = ['owngoal', 'own_goal'].includes(type) && event.participant_id == null ? (side === 'home' ? 'away' : 'home') : side;
     return {
       minute,
       scorer: String(player),
