@@ -160,13 +160,15 @@ async function generateBothReportsV4(req, res) {
 
 async function generateStagingReportV4(req, res) {
   try {
-    assertGenerationEnabled();
+    require('../services/reportGenerationPolicy').withManualDraftGeneration(() => assertGenerationEnabled());
     const writerProvider = req.body?.writerProvider || 'claude';
     if (!['openai', 'claude'].includes(writerProvider)) {
       return res.status(400).json({ error: 'writerProvider must be openai or claude' });
     }
     return await withReportGenerationLock(req.params.matchId, req.params.teamSlug, async assertOwnership => {
-      const result = await generateReportPipelineV4({ matchId: req.params.matchId, teamSlug: req.params.teamSlug, options: { saveInterpretation: req.query.debug === 'true', writerProvider, trigger: 'manual-staging', force: true, assertOwnership } });
+      const result = await require('../services/reportGenerationPolicy').withManualDraftGeneration(() =>
+        generateReportPipelineV4({ matchId: req.params.matchId, teamSlug: req.params.teamSlug, options: { saveInterpretation: req.query.debug === 'true', writerProvider, trigger: 'manual-staging', force: true, assertOwnership } })
+      );
       await assertOwnership();
       const staged = await ReportStaging.findOneAndUpdate(
         { match_id: Number(req.params.matchId), team_slug: String(req.params.teamSlug).toLowerCase() },
@@ -200,6 +202,21 @@ async function getStagingReportV4(req, res) {
   }
 }
 
+async function getStagingEvidenceV4(req, res) {
+  try {
+    const staged = await ReportStaging.findOne({
+      match_id: Number(req.params.matchId),
+      team_slug: String(req.params.teamSlug).toLowerCase()
+    }).lean();
+    if (!staged) return res.status(404).json({ error: 'No V4 staging report found' });
+    const generationId = staged.report?.meta?.generation_id || staged.metadata?.generation_id;
+    const trace = generationId ? await ReportGenerationTrace.findOne({ generation_id: generationId }).lean() : null;
+    return res.json({ ok: true, evidence: require('../services/reportEvidenceAudit').buildEvidenceAudit({ staged, trace }) });
+  } catch (error) {
+    return res.status(error.status || 500).json({ error: 'Failed to load evidence', detail: error.message });
+  }
+}
+
 async function promoteStagingReportV4(req, res) {
   try {
     return await withReportGenerationLock(req.params.matchId, req.params.teamSlug, async assertOwnership => {
@@ -217,4 +234,4 @@ async function promoteStagingReportV4(req, res) {
   }
 }
 
-module.exports = { generateReportV4, generateReportV4ForTeam, generateBothReportsV4, generateBothReportsV4ForMatch, generateStagingReportV4, getStagingReportV4, promoteStagingReportV4 };
+module.exports = { generateReportV4, generateReportV4ForTeam, generateBothReportsV4, generateBothReportsV4ForMatch, generateStagingReportV4, getStagingReportV4, getStagingEvidenceV4, promoteStagingReportV4 };

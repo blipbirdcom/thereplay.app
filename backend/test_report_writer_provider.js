@@ -20,6 +20,191 @@ const report = { headline: 'A 0-0 draw', summary_paragraphs: ['The match ended 0
 const facts = { final_score: { home: 0, away: 0 }, scoring_events: [] };
 const dossier = { focused_club: { name: 'Home' }, authoritative_facts: facts, prohibited_or_unsupported_claims: [], supported_observations: { reporter_facts: [], potm: {} } };
 
+test('Run 1 uses creator context, rejects unknown creator IDs and never sends reporter posts', async () => {
+  const creatorComments = [{ id: 'one', author: 'Creator', minute: 20, text: 'A cross reached the striker.' }];
+  const create = mock.method(client.chat.completions, 'create', async () => ({
+    choices: [{ message: { content: JSON.stringify({
+      creator_observations: [
+        { source_id: 'one', observation: 'A cross reached the striker.' },
+        { source_id: 'unknown', observation: 'Invented source.' }
+      ],
+      social_context: [{ tweet_id: 'invented', suitable_for_report: true }]
+    }) } }]
+  }));
+  const trace = {};
+  const result = await interpretMatch({
+    match: { score: { home: 0, away: 0 } }, teamFocus: 'Home', teamSide: 'home',
+    tweets: [{ tweet_id: 'private-test', text: 'Do not send this post' }], creatorComments, trace
+  });
+  assert.deepEqual(trace.input_snapshot.creator_comments, creatorComments);
+  assert.equal(trace.input_snapshot.tweets, undefined);
+  assert.ok(create.mock.calls[0].arguments[0].messages[1].content.includes('A cross reached the striker.'));
+  assert.ok(!create.mock.calls[0].arguments[0].messages[1].content.includes('Do not send this post'));
+  assert.deepEqual(result.social_context, []);
+  assert.deepEqual(result.creator_observations.map(item => item.source_id), ['one']);
+});
+
+test('interpreter retains both teams dismissal variants, even beyond the 50-event limit', async () => {
+  mock.method(client.chat.completions, 'create', async () => ({
+    choices: [{ message: { content: '{}' } }]
+  }));
+  const trace = {};
+  const events = [
+    { type: 'YELLOWREDCARD', player_name: 'Away Player', team: 'away' },
+    { type: 'RED_CARD', player_name: 'Home Player', team: 'home' },
+    { type: 'redcard', player_name: 'Rescinded', rescinded: true },
+    ...Array.from({ length: 50 }, (_, index) => ({ type: 'YELLOWCARD', player_name: `Player ${index}` })),
+    { type: 'SECOND_YELLOW', player_name: 'Late Player', team: 'away' }
+  ];
+  await interpretMatch({ match: { score: { home: 0, away: 0 }, events }, teamFocus: 'Home', teamSide: 'home', trace });
+  const timeline = trace.input_snapshot.timeline;
+  assert.ok(timeline.some(event => event.player === 'Away Player'));
+  assert.ok(timeline.some(event => event.player === 'Home Player'));
+  assert.ok(timeline.some(event => event.player === 'Late Player'));
+  assert.ok(!timeline.some(event => event.player === 'Rescinded'));
+});
+
+test('V4 dossier recognises dismissal variants and excludes rescinded cards', () => {
+  const events = [
+    { type: 'RED_CARD', player_name: 'Home Player', team: 'home', minute: 20 },
+    { type: 'SECOND_YELLOW', player_name: 'Away Player', team: 'away', minute: 50 },
+    { type: 'YELLOWREDCARD', player_name: 'Rescinded', rescinded: true },
+  ];
+  const result = buildEditorialDossierV4({
+    interpretation: {}, authoritativeMatchFacts: facts, teamFocus: 'Home',
+    teamSide: 'home', competitionContext: {}, potm: {}, match: { events }
+  });
+  assert.deepEqual(result.verified_match_context.non_scoring_events.dismissals.map(event => [event.player, event.side]), [
+    ['Home Player', 'home'], ['Away Player', 'away']
+  ]);
+});
+
+test('dismissal coverage checks only the main narrative for each named player', () => {
+  const { dismissalCoverageIssues } = require('./services/matchReportWriterV4');
+  const cards = { ...dossier, verified_match_context: { non_scoring_events: { dismissals: [
+    { player: 'Caspar Jander', side: 'away', minute: 24 },
+    { player: 'José Silva', side: 'home', minute: 73 }
+  ] } } };
+  const base = { ...report, key_moments: ['Jander was sent off.', 'Silva saw red.'] };
+  assert.equal(dismissalCoverageIssues(base, cards).length, 2);
+  assert.equal(dismissalCoverageIssues({ ...base, summary_paragraphs: ['Jander received a second yellow.', 'Silva saw red.'] }, cards).length, 0);
+  assert.equal(dismissalCoverageIssues({ ...base, summary_paragraphs: ['Jander was sent off.'] }, cards).length, 1);
+  assert.equal(dismissalCoverageIssues(base, dossier).length, 0);
+});
+
+test('V4 repairs an omitted dismissal once and keeps correction usage in the trace', async () => {
+  process.env.CLAUDE_API_KEY = 'test-only';
+  const withCard = { ...dossier, verified_match_context: { non_scoring_events: { dismissals: [
+    { player: 'Caspar Jander', side: 'away', minute: 24 }
+  ] } } };
+  const trace = {};
+  let count = 0;
+  const post = mock.method(axios, 'post', async () => ({
+    data: { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(
+      ++count === 1 ? { ...report, key_moments: ['Jander sent off'] }
+        : { ...report, summary_paragraphs: ['Jander was sent off after a second yellow card.'] }
+    ) }] }
+  }));
+  const result = await writeMatchReportV4({ dossier: withCard, trace });
+  assert.equal(post.mock.callCount(), 2);
+  assert.match(result.summary_paragraphs[0], /sent off/);
+  assert.deepEqual(trace.requests.map(request => request.kind), ['initial', 'repair']);
+  assert.match(trace.repair_prompt, /Jander.*dismissal/);
+  assert.deepEqual(trace.coverage_warnings || [], []);
+});
+
+test('unresolved dismissal or a failed coverage-only correction is reported without blocking', async () => {
+  process.env.CLAUDE_API_KEY = 'test-only';
+  const withCard = { ...dossier, verified_match_context: { non_scoring_events: { dismissals: [
+    { player: 'Caspar Jander', side: 'away', minute: 24 }
+  ] } } };
+  let fail = false;
+  let calls = 0;
+  const post = mock.method(axios, 'post', async () => {
+    calls += 1;
+    if (fail && calls === 2) throw new Error('test network error');
+    return { data: { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(report) }] } };
+  });
+  const warn = mock.method(console, 'warn', () => {});
+  const error = mock.method(console, 'error', () => {});
+  let trace = {};
+  await writeMatchReportV4({ dossier: withCard, trace });
+  assert.equal(post.mock.callCount(), 2);
+  assert.match(trace.coverage_warnings[0], /Jander/);
+  assert.equal(warn.mock.callCount(), 1);
+  fail = true;
+  calls = 0;
+  trace = {};
+  const result = await writeMatchReportV4({ dossier: withCard, trace });
+  assert.equal(result.headline, report.headline);
+  assert.equal(calls, 2);
+  assert.match(trace.coverage_warnings[0], /correction failed/i);
+  assert.match(trace.coverage_warnings[1], /Jander/);
+  assert.equal(error.mock.callCount(), 1);
+});
+
+test('a malformed or unsafe dismissal-only repair cannot replace the valid original', async () => {
+  process.env.CLAUDE_API_KEY = 'test-only';
+  const withCard = { ...dossier, verified_match_context: { non_scoring_events: { dismissals: [
+    { player: 'Caspar Jander', side: 'away', minute: 24 }
+  ] } } };
+  let replacement = {};
+  let count = 0;
+  mock.method(axios, 'post', async () => ({
+    data: { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(++count % 2 ? report : replacement) }] }
+  }));
+  mock.method(console, 'warn', () => {});
+  mock.method(console, 'error', () => {});
+  for (const candidate of [{}, { ...report, headline: 'A 3-0 victory', summary_paragraphs: ['Jander was sent off.'] }]) {
+    replacement = candidate;
+    const trace = {};
+    const result = await writeMatchReportV4({ dossier: withCard, trace });
+    assert.equal(result.headline, report.headline);
+    assert.match(trace.coverage_warnings[0], /correction rejected/i);
+    assert.match(trace.coverage_warnings[1], /Jander/);
+  }
+});
+
+test('a failed correction does not bypass existing hard validation errors', async () => {
+  process.env.CLAUDE_API_KEY = 'test-only';
+  const withCard = { ...dossier, verified_match_context: { non_scoring_events: { dismissals: [
+    { player: 'Caspar Jander', side: 'away', minute: 24 }
+  ] } } };
+  let count = 0;
+  mock.method(axios, 'post', async () => {
+    if (++count === 2) throw new Error('test network error');
+    return { data: { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ ...report, headline: 'A 3-0 victory' }) }] } };
+  });
+  await assert.rejects(writeMatchReportV4({ dossier: withCard, trace: {} }), /Claude report request failed/);
+  assert.equal(count, 2);
+});
+
+test('Claude schema permits optional creator quotes and writer receives creator guidance', async () => {
+  process.env.CLAUDE_API_KEY = 'test-only';
+  const quote = { source_id: 'one', quote: 'cross reached the striker', after_paragraph: 0 };
+  const post = mock.method(axios, 'post', async () => ({
+    data: { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ ...report, creator_quote: quote }) }] }
+  }));
+  const result = await writeMatchReportV4({
+    dossier: { ...dossier, creator_comments: [{ id: 'one', author: 'Creator', text: 'The cross reached the striker.' }] }
+  });
+  const payload = post.mock.calls[0].arguments[1];
+  assert.ok(payload.output_config.format.schema.properties.creator_quote);
+  assert.match(payload.messages[0].content[0].text, /direct creator quote is optional/i);
+  assert.match(payload.messages[0].content[0].text, /do not refer to "the commentary"/i);
+  assert.match(payload.messages[0].content[0].text, /never refer to the provider/i);
+  assert.deepEqual(payload.output_config.format.schema.properties.creator_quote.anyOf[1].required, ['source_id', 'quote', 'after_paragraph']);
+  assert.deepEqual(result.creator_quote, quote);
+});
+
+test('a creator opinion inside a verified quote is not treated as an unverified narrator claim', () => {
+  const { validateReport } = require('./services/matchReportWriterV4');
+  const issues = validateReport({
+    ...report, creator_quote: { source_id: 'one', quote: 'That was crucial.' }
+  }, { ...dossier, prohibited_or_unsupported_claims: ['crucial'] });
+  assert.deepEqual(issues, []);
+});
+
 test('defaults, explicit models, invalid provider and missing Claude key', () => {
   delete process.env.REPORT_MODEL;
   assert.deepEqual(getReportWriterConfig(), { provider: 'openai', model: 'gpt-4o-mini' });
@@ -145,6 +330,8 @@ test('Claude truncation, refusal and API failures fail explicitly without leakin
 });
 
 test('draft controllers select providers, save only drafts, and fail configuration checks before generation', async () => {
+  process.env.NODE_ENV = 'staging';
+  delete process.env.REPORT_GENERATION_ENABLED;
   const ReportGenerationLock = require('./models/ReportGenerationLock');
   mock.method(ReportGenerationLock, 'findOneAndUpdate', async () => ({}));
   mock.method(ReportGenerationLock, 'exists', async () => true);
@@ -162,6 +349,7 @@ test('draft controllers select providers, save only drafts, and fail configurati
     const calls = [];
     require.cache[pipelinePath] = { id: pipelinePath, filename: pipelinePath, loaded: true, exports: {
       [`generateReportPipeline${version === 'V2' ? '' : version}`]: async args => {
+        require('./services/reportGenerationPolicy').assertGenerationEnabled();
         calls.push(args);
         return { report: { ...report, meta: { writer_provider: args.options.writerProvider } }, metadata: {} };
       }
@@ -267,6 +455,7 @@ test('V4 accepts away winner-first scores, goalless prose, punctuation and histo
   const cases = [
     { score: { home: 0, away: 1 }, headline: 'Away won 1-0', prose: 'A 1-0 away victory was secured late.' },
     { score: { home: 0, away: 0 }, headline: 'Neither side found a way through', prose: 'The match ended in a goalless draw.' },
+    { score: { home: 4, away: 1 }, headline: 'Home won 4-1', prose: 'Possession finished 50-50, and both sides completed 85 per cent of their passes.' },
     { score: { home: 2, away: 1 }, headline: 'A late breakthrough', prose: 'The match finished 2:1. Last season they recorded a 4-0 win.' },
     { score: { home: 0, away: 1 }, headline: 'A narrow defeat', prose: 'Home lost 1\u20130.' },
     { score: { home: 1, away: 1 }, headline: 'The points were shared', prose: 'Both sides scored once.' },
@@ -334,9 +523,37 @@ test('Run 1 records its OpenAI model and usage, including cached prompt details'
   mock.method(client.chat.completions, 'create', async () => ({ id: 'run1-request', usage, choices: [{ message: { content: '{}' }, finish_reason: 'stop' }] }));
   await interpretMatch({ match: { score: { home: 0, away: 0 } }, teamFocus: 'Home', teamSide: 'home', trace });
   assert.equal(trace.provider, 'openai');
-  assert.equal(trace.model, process.env.INTERPRETATION_MODEL || 'gpt-4o-mini');
+  assert.equal(trace.model, process.env.INTERPRETATION_MODEL || 'gpt-6-luna');
   assert.deepEqual(trace.requests[0].usage, usage);
   assert.equal(trace.requests[0].request_id, 'run1-request');
+});
+
+test('Run 1 uses compatible Luna request parameters and preserves legacy overrides', async () => {
+  delete process.env.INTERPRETATION_MODEL;
+  const create = mock.method(client.chat.completions, 'create', async () => ({
+    choices: [{ message: { content: '{}' }, finish_reason: 'stop' }]
+  }));
+  const args = { match: { score: { home: 0, away: 0 } }, teamFocus: 'Home', teamSide: 'home' };
+  await interpretMatch(args);
+  const luna = create.mock.calls[0].arguments[0];
+  assert.equal(luna.model, 'gpt-6-luna');
+  assert.equal(luna.reasoning_effort, 'none');
+  assert.equal(luna.max_completion_tokens, 3000);
+  assert.equal(luna.temperature, undefined);
+  assert.equal(luna.max_tokens, undefined);
+  process.env.INTERPRETATION_MODEL = 'gpt-4o-mini';
+  await interpretMatch(args);
+  const legacy = create.mock.calls[1].arguments[0];
+  assert.equal(legacy.model, 'gpt-4o-mini');
+  assert.equal(legacy.temperature, 0.3);
+  assert.equal(legacy.max_tokens, 3000);
+  process.env.INTERPRETATION_MODEL = 'gpt-6-luna';
+  await interpretMatch({ ...args, creatorComments: Array.from({ length: 29 }, (_, id) => ({ id: String(id), text: 'Observation' })) });
+  assert.equal(create.mock.calls[2].arguments[0].max_completion_tokens, 7275);
+  await interpretMatch({ ...args, creatorComments: Array.from({ length: 100 }, (_, id) => ({ id: String(id), text: 'Observation' })) });
+  assert.equal(create.mock.calls[3].arguments[0].max_completion_tokens, 16000);
+  create.mock.mockImplementation(async () => ({ choices: [{ message: { content: '{}' }, finish_reason: 'length' }] }));
+  await assert.rejects(interpretMatch(args), /exceeded the completion token limit/);
 });
 
 test('V4 provider finish, assist and score progression override conflicting Run 1 details', () => {

@@ -93,9 +93,9 @@ async function saveReportToDatabase({ report, matchId, teamSlug, metadata }) {
     existingReport.summary_paragraphs = report.summary_paragraphs;
     existingReport.key_moments = report.key_moments;
     existingReport.commentary = report.commentary;
+    existingReport.creator_comment_ids = report.creator_comment_ids || [];
     existingReport.player_of_the_match = report.player_of_the_match;
     existingReport.sources = report.sources;
-    existingReport.embedded_tweets = report.embedded_tweets;
     existingReport.content = report.content;
     existingReport.team_name = report.team_name;
     existingReport.competition = report.competition;
@@ -110,11 +110,9 @@ async function saveReportToDatabase({ report, matchId, teamSlug, metadata }) {
     existingReport.generated.commentary = report.commentary;
     existingReport.generated.player_of_the_match = report.player_of_the_match;
     existingReport.generated.sources = report.sources;
-    existingReport.generated.embedded_tweets = report.embedded_tweets;
     
     
     // Mark as modified (important for nested objects/arrays in Mongoose)
-    existingReport.markModified('embedded_tweets');
     existingReport.markModified('sources');
     existingReport.markModified('meta');
     existingReport.markModified('generated');
@@ -148,6 +146,17 @@ async function saveReportToDatabase({ report, matchId, teamSlug, metadata }) {
     competition: metadata.competition,
     stage: metadata.stage
   });
+
+  let xPublication;
+  if (process.env.X_REPORT_PUBLISH_MODE === 'live' || process.env.X_REPORT_PUBLISH_MODE === 'dry-run') {
+    try {
+      if (require('../services/xReportPublisher').allowedTeamIds().includes(Number(teamId))) {
+        xPublication = { state: 'pending', mode: process.env.X_REPORT_PUBLISH_MODE, queued_at: new Date() };
+      }
+    } catch (error) {
+      console.error('[x-publishing] Report saved without X publication:', error.message);
+    }
+  }
   
   // Create new report document with both top-level AND generated.* fields for backwards compatibility
   const reportDoc = await Report.create({
@@ -161,6 +170,7 @@ async function saveReportToDatabase({ report, matchId, teamSlug, metadata }) {
     summary_paragraphs: report.summary_paragraphs,
     key_moments: report.key_moments,
     commentary: report.commentary,
+    creator_comment_ids: report.creator_comment_ids || [],
     player_of_the_match: report.player_of_the_match,
     sources: report.sources,
     embedded_tweets: report.embedded_tweets,
@@ -179,6 +189,7 @@ async function saveReportToDatabase({ report, matchId, teamSlug, metadata }) {
     },
     
     meta: report.meta,
+    ...(xPublication ? { x_publication: xPublication } : {}),
     json_ld: jsonLd,
     keywords: keywords,
     created_at: new Date(),
@@ -201,6 +212,11 @@ async function saveReportToDatabase({ report, matchId, teamSlug, metadata }) {
   }
   
   await linkGenerationTrace(report, reportDoc._id);
+  if (reportDoc.x_publication?.state === 'pending') {
+    void require('../services/xReportPublisher').publishReport(reportDoc._id).catch(error => {
+      console.error('[x-publishing] Failed to process new report:', error.message);
+    });
+  }
   
   return reportDoc.toObject();
 }
@@ -435,11 +451,9 @@ async function generateStagingReportV2(req, res) {
     const saveInterpretation = req.query.debug === 'true';
     const { provider: writerProvider } = getReportWriterConfig(req.body?.writerProvider);
 
-    const result = await generateReportPipeline({
-      matchId,
-      teamSlug,
-      options: { saveInterpretation, writerProvider }
-    });
+    const result = await require('../services/reportGenerationPolicy').withManualDraftGeneration(() =>
+      generateReportPipeline({ matchId, teamSlug, options: { saveInterpretation, writerProvider } })
+    );
     const { report, interpretation, metadata } = result;
 
     const setObj = {

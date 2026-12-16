@@ -6,32 +6,44 @@ const pipeline = require('./services/reportPipeline');
 const interpretation = require('./services/matchInterpretation');
 const writer = require('./services/matchReportWriterV4');
 const dossierBuilder = require('./services/reportEvidenceDossierV4');
+const creatorEvidenceService = require('./services/creatorReportEvidence');
 
 afterEach(() => mock.restoreAll());
 
-function loadPipeline({ tweets = [], usableTweets = [], prepareError, writerError } = {}) {
+function loadPipeline({ tweets = [], usableTweets = [], creatorEvidence = [], creatorQuote = null, prepareError, writerError, coverageWarnings = [] } = {}) {
   const snapshots = [];
+  let writtenDossier;
+  let interpretedComments;
   mock.method(Trace.prototype, 'save', async function () {
     snapshots.push(this.toObject());
     return this;
   });
   mock.method(pipeline, 'prepareMatchData', async () => {
     if (prepareError) throw prepareError;
-    return { match: { match_id: 123 }, team: {}, teamFocus: 'Home', teamSide: 'home', tweets, competitionContext: {} };
+    return { match: { match_id: 123 }, team: { id: 1 }, teamFocus: 'Home', teamSide: 'home', tweets, competitionContext: {} };
+  });
+  mock.method(creatorEvidenceService, 'loadCreatorEvidence', async (matchId, teamId, cutoff) => {
+    assert.equal(matchId, 123);
+    assert.equal(teamId, 1);
+    assert.ok(cutoff instanceof Date);
+    return creatorEvidence;
   });
   mock.method(pipeline, 'validateAuthoritativeMatchData', () => ({ validation_warnings: [] }));
   mock.method(pipeline, 'determinePOTM', () => ({}));
   mock.method(pipeline, 'enrichReport', ({ report }) => ({ ...report, embedded_tweets: [] }));
-  mock.method(interpretation, 'interpretMatch', async ({ trace }) => {
+  mock.method(interpretation, 'interpretMatch', async ({ trace, creatorComments }) => {
+    interpretedComments = creatorComments;
     trace.model = 'gpt-4o-mini';
     trace.requests.push({ kind: 'initial', usage: { prompt_tokens: 10, completion_tokens: 5 } });
-    return {};
+    return { creator_observations: creatorComments.map(comment => ({ source_id: comment.id, observation: comment.text })) };
   });
   mock.method(dossierBuilder, 'buildEditorialDossierV4', () => ({ supported_observations: { reporter_facts: usableTweets } }));
-  mock.method(writer, 'writeMatchReportV4', async ({ trace }) => {
+  mock.method(writer, 'writeMatchReportV4', async ({ trace, dossier }) => {
+    writtenDossier = dossier;
     trace.requests.push({ kind: 'initial', usage: { input_tokens: 100, output_tokens: 25, cache_read_input_tokens: 200 } });
+    trace.coverage_warnings = coverageWarnings;
     if (writerError) throw writerError;
-    return { meta: { writer_provider: 'claude' } };
+    return { meta: { writer_provider: 'claude' }, summary_paragraphs: ['Match story', 'Conclusion'], creator_quote: creatorQuote };
   });
   const path = require.resolve('./services/reportPipelineV4');
   const previous = require.cache[path];
@@ -39,12 +51,55 @@ function loadPipeline({ tweets = [], usableTweets = [], prepareError, writerErro
   return {
     generate: require(path).generateReportPipelineV4,
     snapshots,
+    get writtenDossier() { return writtenDossier; },
+    get interpretedComments() { return interpretedComments; },
     restore() {
       if (previous) require.cache[path] = previous;
       else delete require.cache[path];
     }
   };
 }
+
+test('dismissal coverage warnings persist in the generation trace for admin review', async () => {
+  const loaded = loadPipeline({ coverageWarnings: ['Check dismissal in the main summary.'] });
+  try {
+    await loaded.generate({ matchId: 123, teamSlug: 'home' });
+    const saved = loaded.snapshots.at(-1);
+    assert.deepEqual(saved.validation.warnings, ['Check dismissal in the main summary.']);
+    assert.deepEqual(saved.run2.coverage_warnings, ['Check dismissal in the main summary.']);
+  } finally { loaded.restore(); }
+});
+
+test('creator evidence reaches the writer, adds an exact attributed quote and records possible sources', async () => {
+  const creatorEvidence = [
+    { id: 'one', author: 'Alex Taylor', text: 'A terrific pass opened the defence.' },
+    { id: 'two', author: 'Alex Taylor', text: 'The crowd is loud.' }
+  ];
+  const loaded = loadPipeline({ creatorEvidence, creatorQuote: { source_id: 'one', quote: 'terrific pass', after_paragraph: 0 } });
+  try {
+    const result = await loaded.generate({ matchId: 123, teamSlug: 'home' });
+    assert.deepEqual(loaded.interpretedComments, creatorEvidence);
+    assert.deepEqual(loaded.writtenDossier.creator_comments, creatorEvidence);
+    assert.deepEqual(loaded.writtenDossier.creator_observations.map(item => item.source_id), ['one', 'two']);
+    assert.deepEqual(result.report.creator_comment_ids, ['one', 'two']);
+    assert.deepEqual(result.report.summary_paragraphs, ['Match story', 'Alex Taylor said: “terrific pass”', 'Conclusion']);
+    assert.equal(result.report.creator_quote, undefined);
+    assert.deepEqual(loaded.snapshots.at(-1).run2.output.assembled_report.creator_comment_ids, ['one', 'two']);
+  } finally { loaded.restore(); }
+});
+
+test('invented creator quote selections are discarded without blocking the report', async () => {
+  const loaded = loadPipeline({
+    creatorEvidence: [{ id: 'one', author: 'Creator', text: 'A terrific pass.' }],
+    creatorQuote: { source_id: 'one', quote: 'invented text', after_paragraph: 0 }
+  });
+  try {
+    const result = await loaded.generate({ matchId: 123, teamSlug: 'home' });
+    assert.deepEqual(result.report.summary_paragraphs, ['Match story', 'Conclusion']);
+    assert.match(loaded.snapshots.at(-1).validation.warnings[0], /Creator quotation discarded/);
+    assert.equal(loaded.snapshots.at(-1).status, 'completed');
+  } finally { loaded.restore(); }
+});
 
 test('a report with no usable tweets is flagged, not delayed or regenerated', async () => {
   const loaded = loadPipeline({ tweets: [{ tweet_id: 'irrelevant' }] });
@@ -115,7 +170,7 @@ test('Report schema persists the social flag and generation trigger', () => {
   assert.equal(report.toObject().meta.generation_trigger, 'manual');
 });
 
-test('immediate collection searches through now, once per focused team, without rewriting reports', async () => {
+test('preparation never collects or reads reporter tweets for either team', async () => {
   mock.method(require('./services/coveragePolicy'), 'assertReportTeam', async (_match, team) => team);
   const readiness = require('./services/reportMatchReadiness');
   const history = require('./services/reportHistoricalContext');
@@ -143,8 +198,7 @@ test('immediate collection searches through now, once per focused team, without 
       return { id, country_id: 462, name: id === 1 ? 'Home' : 'Away', slug: id === 1 ? 'home' : 'away', twitter: { reporters: [{ handle: `reporter${id}` }] } };
     }
   }));
-  const count = mock.method(Tweet, 'countDocuments', async () => 0);
-  mock.method(Tweet, 'find', () => ({ sort() { return this; }, limit() { return this; }, lean: async () => [] }));
+  const findTweets = mock.method(Tweet, 'find', () => assert.fail('Reporter tweets must not be read'));
   const search = mock.method(twitter, 'searchByUser', async () => ({ tweets: [] }));
   mock.method(Report, 'updateOne', async () => assert.fail('Tweet gathering must not modify saved reports'));
   const path = require.resolve('./services/reportPipeline');
@@ -152,17 +206,10 @@ test('immediate collection searches through now, once per focused team, without 
   delete require.cache[path];
   try {
     const { prepareMatchData } = require(path);
-    const before = Date.now();
-    await Promise.all([prepareMatchData(123, 'home'), prepareMatchData(123, 'away')]);
-    assert.equal(search.mock.callCount(), 2);
-    assert.deepEqual(count.mock.calls.map(call => call.arguments[0].team_id.$in).sort(), [[1], [2]]);
-    assert.deepEqual(search.mock.calls.map(call => call.arguments[0][0]).sort(), ['reporter1', 'reporter2']);
-    for (const call of search.mock.calls) {
-      const options = call.arguments[1];
-      assert.equal(options.since.getTime(), kickoff.getTime());
-      assert.ok(options.until.getTime() >= before);
-      assert.ok(options.until.getTime() - kickoff.getTime() > 100 * 60 * 1000);
-    }
+    const prepared = await Promise.all([prepareMatchData(123, 'home'), prepareMatchData(123, 'away')]);
+    assert.equal(search.mock.callCount(), 0);
+    assert.equal(findTweets.mock.callCount(), 0);
+    assert.deepEqual(prepared.map(item => item.tweets), [[], []]);
   } finally {
     require.cache[path] = previous;
     if (originalKey === undefined) delete process.env.TWITTERAPI_KEY;

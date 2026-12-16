@@ -58,9 +58,12 @@ Backend HTTP access logging remains enabled.
 
 ## Match report generation and usage
 
-Report generation is disabled on staging for both automated jobs and manual
-admin tests (detected by `NODE_ENV` or `RAILWAY_ENVIRONMENT_NAME`). Setting
-`REPORT_GENERATION_ENABLED=false` also disables generation in any environment.
+Automatic generation and direct report regeneration are disabled on staging
+(detected by `NODE_ENV` or `RAILWAY_ENVIRONMENT_NAME`). Authenticated admins
+can manually generate private V2, V3 or V4 drafts from Report Testing, then
+explicitly promote a draft to the report visible in that environment. Drafts
+require configured AI credentials and incur provider charges. Setting
+`REPORT_GENERATION_ENABLED=false` disables even manual drafts in any environment.
 Report eligibility follows the public coverage policy below, not a club's
 country field. Welsh clubs playing in supported English leagues are included.
 Stored reports outside public coverage remain available to administrators but
@@ -103,9 +106,11 @@ result before starting a generation trace or AI request. Failed paid V4 attempts
 have a six-hour automatic retry cooldown; explicit single-report regeneration
 can bypass this cooldown, but not the staging or English-team restrictions.
 
-Run 1 uses OpenAI `gpt-4o-mini` unless `INTERPRETATION_MODEL` overrides it.
+Run 1 uses OpenAI `gpt-6-luna` unless `INTERPRETATION_MODEL` overrides it.
 The V4 final reporter defaults to Claude (`CLAUDE_REPORT_MODEL`, default
-`claude-opus-5-5`); its preparation and interpretation stages are not cached.
+`claude-opus-5-5`). Provider-side prompt caching may affect request costs.
+An existing `INTERPRETATION_MODEL` environment setting takes precedence over
+the default and must be updated separately when deploying the model change.
 
 V4 publication and staging entry points share a MongoDB-backed match/team claim.
 Concurrent generation returns HTTP 409 before duplicate AI work starts. Claims
@@ -113,19 +118,26 @@ renew every 30 seconds, expire after 10 minutes without renewal after a crash,
 and are checked before paid runs and publication. Ordinary automatic triggers
 reuse existing V4 reports from the selected provider, even after prompt edits.
 The single-report generate endpoint remains an intentional regeneration action;
-staging generation remains explicit. No migration or historical regeneration
+draft generation remains explicit. No migration or historical regeneration
 is performed by this change.
 
-Reporter tweets are collected immediately for the focused team, without an
-additional wait. Home and away reports run concurrently. The former five-minute
-tweet-backfill regeneration job is removed: a missing or unused tweet is not a
-reason to rerun the AI pipeline. Report `meta.social_evidence` and generation
-traces distinguish available, usable and embedded tweets, with
-`generated_without_usable_tweets` identifying articles written without usable
-reporter evidence. This is diagnostic metadata, not a public warning badge.
+Reporter posts are no longer collected for matches or supplied to report
+generation. The separate TwitterAPI.io hashtag feed and X report publishing
+remain independent. Previously collected posts and embedded copies remain
+subject to the existing retention policy; old article text is not rewritten.
+X report publishing defaults to Southampton (Sportmonks team ID 65) only.
+`X_REPORT_ALLOWED_TEAM_IDS` can explicitly list additional numeric IDs, separated
+by commas. Only allowed teams are queued or sent; already-pending reports for
+other teams remain pending and could post if those teams are later allowed.
+Invalid allowlists prevent X posting but do not prevent reports from being saved.
+The global `X_REPORT_PUBLISH_MODE` still defaults to `off`; this does not enable
+live posting or affect the fan feed.
+If an old article is regenerated, stored embedded copies remain historical
+records until expiry; they are not sources for the regenerated article.
+Home and away reports run concurrently.
 The two-minute final-whistle-to-publication goal is not a guaranteed deadline:
 match-status polling currently runs every two minutes, followed by provider
-collection and AI latency. No intentional tweet delay is added.
+match data preparation and AI latency.
 
 Tweet retention is 30 days from the original post's `created_at`, not its fetch
 date. A startup cleanup and one-minute sweep delete expired tweet records and
@@ -139,11 +151,60 @@ Deletion is asynchronous (normally within a minute while the service is running)
 this policy applies to the live database, not historical database backups.
 The tweet provider is unchanged.
 
+### On-demand staging team refresh
+
+`backend/scripts/refresh_staging_team_data.js` copies Southampton (65) and
+Notts County (98) fixtures and linked team-perspective reports for their latest
+domestic season from `fulltime` into `fulltime-staging`. It uses the season
+name of each team's latest domestic match through today and includes matching
+cup fixtures. It does not generate reports, modify production, change staging
+coverage settings, or copy creator accounts/comments. Copied reports omit X
+publication state and creator-comment IDs; other staging report links remain
+in place. Existing staging match data is refreshed from production.
+
+Set `PRODUCTION_READ_URI` and `STAGING_WRITE_URI` privately in the shell; use
+a read-only production database account and a staging-only write account. Do
+not commit or print credentials. From `backend`, run:
+
+```
+node scripts/refresh_staging_team_data.js
+node scripts/refresh_staging_team_data.js --apply
+```
+
+The first command is a read-only preview. The second requires an interactive
+terminal if staging reports conflict: it shows both headlines and asks whether
+to keep or replace each report, or quit before any writes. A later refresh will
+also ask about reports copied previously. Database names, linked reports and
+duplicate records are checked before writing. A concurrent report change
+aborts a replacement; the refresh is not transactional, so an error during
+application may leave earlier writes completed. Review the error and rerun.
+Staging must already have the teams and appropriate public coverage enabled;
+league tables, other teams' reports and production creator comments are not
+copied. Staging report generation is manual-draft-only.
+
+For ongoing Southampton live-match testing, set
+`STAGING_SOUTHAMPTON_LIVE_SYNC=true` and `STAGING_PRODUCTION_READ_URI` to a
+**read-only** MongoDB connection to the `fulltime` production database. The
+backend must be running in staging against `fulltime-staging`. This job runs
+independently of `ENABLE_CRON`, immediately at startup and every two minutes:
+it copies Southampton fixtures within one hour before to six hours after
+kickoff, including provider match commentary, scores, events and statistics.
+It preserves staging report links, drafts and creator comments, and never
+copies reports or writes to production. Other teams, including Notts County,
+are not synchronized unless they are Southampton's opponent in that fixture.
+Updates are as fresh as the production match data plus up to two minutes and
+network delays; source outages are logged and retried on the next tick.
+Use a staging-only target account and a production read-only account, and
+disable the flag when testing ends. This job does not enable automatic report
+generation, the X posting worker, or the other cron jobs.
+
 Matches finishing after extra time (`AET`) or penalties (`FT_PEN`/`FTP`) count as
 finished for the instant trigger, missing-report monitors, the backup sweep and
 the webhook. Shootout kicks are excluded from the goal ledger; the shootout
 score and winner are passed as authoritative facts, so a level score settled on
-penalties is reported as a win or loss on penalties rather than a draw.
+penalties is reported as a win or loss on penalties rather than a draw. Scored
+penalties during the match count toward score reconciliation; missed and
+rescinded penalties do not.
 
 Generation traces record `trigger`, `forced`, and `published_at` (after saving).
 Each run's `requests` records initial/repair calls, provider, model, response ID,
@@ -153,6 +214,12 @@ and cached/reasoning details when supplied. Missing usage is null, not zero;
 exact currency costs are not inferred from absent usage or hardcoded pricing.
 Internal HTTP callers identify their trigger with `x-report-trigger`.
 
+The instructions in `backend/report-context` separate interpretation, output
+shape, editorial rules, style and creator evidence. Match and team data are
+assembled dynamically in code, not stored as static facts in these files.
+Changes to context files apply on process restart and must be tested with
+representative matches. Prompt hashes and versions are retained in traces.
+
 Only the V4 final writer's stable editorial instructions use Claude's explicit
 five-minute prefix cache. Club identity and the complete indented dossier follow
 the breakpoint. Read/write usage must be measured after deployment; concurrent
@@ -161,6 +228,63 @@ report-guidance block are deliberately unchanged pending a separate quality
 review. Batch processing is not enabled. Score validation allows winner-first
 and club-perspective scores and does not demand a literal score where prose
 already describes the result; explicit contradictory final scores still repair.
+
+Confirmed dismissals are passed to both V4 interpretation and the writer, which
+is instructed to include them in the main narrative without inventing their
+effect. A best-effort name-and-wording check requests at most one correction if
+it cannot find a dismissal there. If that check still fails, the validated report
+can be published; a warning is logged and recorded in the generation trace (and
+shown in the staging draft evidence panel). The check is heuristic, so warnings
+need editorial review and are not proof that the report omitted an event.
+Correction calls may add latency and provider usage. Existing hard validation
+errors still stop generation if they cannot be corrected.
+
+## Creator commentary pilot
+
+Creator commentary is an experimental, super-admin-only pilot and is disabled
+unless the backend has `CREATOR_COMMENTARY_ENABLED=true`. When enabled, a
+signed-in super admin can publish a comment from a covered team's match
+commentary page, and can hide a published comment. Comments are stored
+separately from provider commentary and displayed in the timeline with the
+author's display name, match minute when available, and posting time. The page
+refreshes creator comments every ten seconds. Setting the flag to anything
+other than `true` disables the endpoints without deleting existing comments.
+
+The author can edit their own published comment until that team's published
+report or staging draft exists. Editing is unavailable while a V4 report is
+being generated for that team. Previous text and the editor are retained in a
+private edit history. The comment editor requests the browser's built-in
+spellcheck; availability depends on the browser and its language settings.
+
+When the flag is enabled, V4 report generation supplies all (up to 100)
+published comments for the focused match and team to both the interpreter
+and report writer. Source-linked creator observations from the interpreter are
+also included in the writer dossier.
+Only comments published by the report generation start time are eligible.
+If more than 100 comments are eligible, generation stops with an error rather
+than silently dropping earlier comments. More comments increase model input cost.
+Comments are individual observations, not authoritative match facts. The
+writer incorporates relevant observations in the report's own voice, without
+referring to the commentary or provider. A direct quote is optional and should
+add distinctive, self-contained value. The writer may select one exact excerpt
+and its position; the server verifies the excerpt, requires a named author, and
+inserts attribution before the final paragraph. An invalid selection is discarded
+and logged without blocking the report. An unverified quotation written
+directly into the report prose instead fails generation. All supplied comment
+IDs are stored on the report as possible sources, including comments not
+quoted, so a hidden comment can be traced conservatively.
+
+The super-admin commentary page can list live reports and staged drafts that
+received hidden comments. Hiding a comment does not edit or remove reports.
+This list is calculated from stored source IDs, not a notification or a
+completed-review workflow. A report being generated when a comment is hidden
+may appear later; check again after generation. On staging, use a V4 manual
+draft to test creator evidence; automatic report generation remains disabled.
+
+This pilot does not yet support creator invitations, creator agreements, blogs,
+personal X posting, or earnings. It has not been tested against a deployed
+database or live AI providers. Do not invite creators until the associated
+agreement, access and moderation workflows are implemented and reviewed.
 
 ## Guest homepage preview
 

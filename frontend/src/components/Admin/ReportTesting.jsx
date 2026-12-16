@@ -7,9 +7,11 @@ import React, { useState, useCallback, useEffect } from 'react';
 import { Copy } from 'lucide-react';
 import * as adminApi from '../../api/adminApi';
 import ReportContent from '../ReportContent/ReportContent';
+import ReportEvidencePanel from './ReportEvidencePanel';
 import './ReportTesting.css';
 
 const DEFAULT_MATCH_ID = '19729157';
+const REPORT_VERSIONS = ['v4', 'v3', 'v2'];
 
 function slugify(name) {
   return String(name || '')
@@ -23,8 +25,8 @@ export default function ReportTesting() {
   const [matchIdInput, setMatchIdInput] = useState(DEFAULT_MATCH_ID);
   const [match, setMatch] = useState(null);
   const [side, setSide] = useState('home'); // 'home' | 'away'
-  const [reportVersion, setReportVersion] = useState('v2');
-  const [writerProvider, setWriterProvider] = useState('openai');
+  const [reportVersion, setReportVersion] = useState(REPORT_VERSIONS[0]);
+  const [writerProvider, setWriterProvider] = useState('claude');
   const [comparisonReport, setComparisonReport] = useState(null);
   const [viewMode, setViewMode] = useState('live'); // 'live' | 'staging'
   const [liveReport, setLiveReport] = useState(null);
@@ -164,8 +166,8 @@ export default function ReportTesting() {
       </div>
       <p className="report-testing-hint">
         Load any finished match by ID and generate a staging draft to test report-generation
-        changes locally without affecting the live report visitors see. Promote the draft once
-        you're happy with it.
+        changes without affecting the live report visitors see. Generation uses paid AI APIs.
+        Promote the draft only when you're happy to replace the visible report.
       </p>
 
       <div className="report-testing-controls">
@@ -225,9 +227,9 @@ export default function ReportTesting() {
               onChange={(e) => handleVersionChange(e.target.value)}
               disabled={busy}
             >
-              <option value="v2">V2</option>
-              <option value="v3">V3</option>
-              <option value="v4">V4</option>
+              {REPORT_VERSIONS.map(version => (
+                <option key={version} value={version}>{version.toUpperCase()}</option>
+              ))}
             </select>
             <label htmlFor="report-writer-select">Draft writer</label>
             <select
@@ -236,7 +238,7 @@ export default function ReportTesting() {
               onChange={(event) => setWriterProvider(event.target.value)}
               disabled={busy}
             >
-              <option value="openai">OpenAI (current)</option>
+              <option value="openai">OpenAI</option>
               <option value="claude">Claude (Anthropic)</option>
             </select>
           </div>
@@ -316,6 +318,13 @@ export default function ReportTesting() {
                   </p>
                 )}
                 <ReportContent report={displayedReport} />
+                {viewMode === 'staging' && reportVersion === 'v4' && match && (
+                  <ReportEvidencePanel
+                    key={`${match.match_id}-${teamSlug}-${displayedReport.meta?.generation_id}`}
+                    matchId={match.match_id}
+                    teamSlug={teamSlug}
+                  />
+                )}
               </>
             ) : (
               <p className="report-testing-empty">

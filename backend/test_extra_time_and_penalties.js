@@ -55,6 +55,50 @@ test('shootout result is derived from shootout kicks and excluded from the goal 
   assert.equal(facts.goal_events_reconciled, true);
 });
 
+test('scored match penalties reconcile without counting missed, rescinded or shootout kicks', () => {
+  const match = {
+    ...shootoutMatch(),
+    score: { home: 2, away: 1 },
+    events: [
+      { type: 'PENALTY', minute: 10, team: 'home', player_name: 'Home scorer' },
+      { type: 'PENALTY_GOAL', minute: 20, team: 'away', participant_id: 18, player_name: 'Away scorer' },
+      { type: 'GOAL', minute: 30, team: 'home', participant_id: 8, player_name: 'Home scorer' },
+      { type: 'MISSED_PENALTY', minute: 40, team: 'away', player_name: 'Away taker' },
+      { type: 'PENALTY', minute: 50, team: 'away', player_name: 'Away taker', rescinded: true },
+      kick(1, 'home', true)
+    ]
+  };
+  const facts = validateAuthoritativeMatchData(match);
+  assert.equal(facts.goal_events_reconciled, true);
+  assert.deepEqual(facts.validation_warnings, []);
+  assert.deepEqual(facts.goals.map(goal => [goal.minute, goal.side, goal.type]), [
+    [10, 'home', 'penalty'], [20, 'away', 'penalty_goal'], [30, 'home', 'goal']
+  ]);
+  assert.equal(facts.scoring_events.length, 3);
+
+  const incomplete = validateAuthoritativeMatchData({ ...match, score: { home: 3, away: 1 } });
+  assert.equal(incomplete.goal_events_reconciled, false);
+  assert.match(incomplete.validation_warnings[0], /final score 3-1 does not fully reconcile with 2-1/);
+});
+
+test('Cardiff 4-1 Southampton reconciles the opening penalty with the final score', () => {
+  const match = {
+    teams: { home: { team_id: 69, team_name: 'Cardiff' }, away: { team_id: 65, team_name: 'Southampton' } },
+    score: { home: 4, away: 1 },
+    events: [
+      { type: 'PENALTY', minute: 49, player_name: 'Jack Moylan', team: 'home', participant_id: 69, result: '1-0' },
+      { type: 'GOAL', minute: 66, player_name: 'Chris Willock', team: 'home', participant_id: 69, result: '2-0' },
+      { type: 'GOAL', minute: 70, player_name: 'Jack Moylan', team: 'home', participant_id: 69, result: '3-0' },
+      { type: 'GOAL', minute: 74, player_name: 'Cyle Larin', team: 'away', participant_id: 65, result: '3-1' },
+      { type: 'GOAL', minute: 90, player_name: 'Yousef Salech', team: 'home', participant_id: 69, result: '4-1' }
+    ]
+  };
+  const facts = validateAuthoritativeMatchData(match);
+  assert.equal(facts.goal_events_reconciled, true);
+  assert.deepEqual(facts.validation_warnings, []);
+  assert.equal(facts.goals.length, 5);
+});
+
 test('dossier and writer validation describe a shootout as a win or loss on penalties', () => {
   const match = shootoutMatch();
   const facts = validateAuthoritativeMatchData(match);

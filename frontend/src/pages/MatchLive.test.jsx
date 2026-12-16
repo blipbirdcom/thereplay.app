@@ -2,8 +2,15 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { useParams } from 'react-router-dom';
 import useSSE from '../hooks/useSSE';
 import { getMatch, getTeamSnapshot, getMatchSchema } from '../api';
+import { getCreatorComments, publishCreatorComment, hideCreatorComment, getCreatorReview, getEditableCreatorComments, editCreatorComment } from '../api/creator';
+import { useAuth } from '../contexts/AuthContext';
 import MatchLive from './MatchLive';
 
+jest.mock('../contexts/AuthContext', () => ({ useAuth: jest.fn() }));
+jest.mock('../api/creator', () => ({
+  getCreatorComments: jest.fn(), publishCreatorComment: jest.fn(), hideCreatorComment: jest.fn(), getCreatorReview: jest.fn(),
+  getEditableCreatorComments: jest.fn(), editCreatorComment: jest.fn(),
+}));
 jest.mock('react-router-dom', () => ({
   useParams: jest.fn(),
   Link: ({ to, children, ...props }) => <a href={to} {...props}>{children}</a>,
@@ -38,6 +45,9 @@ const schema = (id = '19729063', headline = 'Southampton vs Portsmouth') => ({
 const script = () => document.getElementById('live-match-structured-data');
 
 beforeEach(() => {
+  useAuth.mockReturnValue({ user: null });
+  getCreatorComments.mockRejectedValue({ status: 404 });
+  getEditableCreatorComments.mockResolvedValue({ comment_ids: [] });
   useParams.mockReturnValue({ teamSlug: 'southampton', matchId: '19729063' });
   useSSE.mockReturnValue({ data: null, status: 'open' });
   getMatch.mockResolvedValue(match);
@@ -46,6 +56,62 @@ beforeEach(() => {
   jest.spyOn(console, 'log').mockImplementation(() => {});
 });
 afterEach(() => jest.restoreAllMocks());
+
+test('interleaves attributed creator commentary and allows a super admin to publish and hide it', async () => {
+  useAuth.mockReturnValue({ user: { role: 'super_admin' } });
+  getMatch.mockResolvedValue({
+    ...match,
+    comments: [{ minute: 70, order: 10, comment: 'A provider update.' }],
+  });
+  getCreatorComments.mockResolvedValue({ comments: [{
+    id: 'one', author_name: 'Creator', minute: 75, text: 'My match observation.', created_at: '2026-10-17T20:00:00Z',
+  }] });
+  publishCreatorComment.mockResolvedValue({});
+  hideCreatorComment.mockResolvedValue({});
+  getCreatorReview.mockResolvedValue({ comments: [], reports: [{ match_id: 19729063, team_slug: 'southampton', headline: 'Report to check' }], drafts: [] });
+  render(<MatchLive />);
+  const creatorCard = await screen.findByText('My match observation.');
+  const items = creatorCard.closest('ul').querySelectorAll('li');
+  expect(items[0]).toHaveTextContent('Creator');
+  expect(items[1]).toHaveTextContent('A provider update.');
+  fireEvent.change(screen.getByLabelText('Add your match commentary'), { target: { value: 'New comment' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Publish commentary' }));
+  await waitFor(() => expect(publishCreatorComment).toHaveBeenCalledWith('19729063', 'southampton', 'New comment'));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Hide comment' })).toBeEnabled());
+  fireEvent.click(screen.getByRole('button', { name: 'Hide comment' }));
+  await waitFor(() => expect(hideCreatorComment).toHaveBeenCalledWith('one'));
+  expect(await screen.findByRole('link', { name: 'Report to check' })).toHaveAttribute('href', '/southampton/match/19729063/report');
+});
+
+test('allows an eligible comment to be edited with browser spellcheck', async () => {
+  useAuth.mockReturnValue({ user: { role: 'super_admin' } });
+  getCreatorComments.mockResolvedValue({ comments: [{
+    id: 'one', author_name: 'Creator', minute: 75, text: 'Original text', created_at: '2026-10-17T20:00:00Z',
+  }] });
+  getEditableCreatorComments.mockResolvedValue({ comment_ids: ['one'] });
+  editCreatorComment.mockResolvedValue({});
+  render(<MatchLive />);
+  const add = await screen.findByLabelText('Add your match commentary');
+  expect(add).toHaveAttribute('spellcheck', 'true');
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit comment' }));
+  const input = screen.getByLabelText('Edit your commentary');
+  expect(input).toHaveValue('Original text');
+  expect(input).toHaveAttribute('spellcheck', 'true');
+  fireEvent.change(input, { target: { value: 'Corrected text' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  await waitFor(() => expect(editCreatorComment).toHaveBeenCalledWith('one', 'Corrected text', 'Original text'));
+});
+
+test('does not offer editing when a report or draft already exists', async () => {
+  useAuth.mockReturnValue({ user: { role: 'super_admin' } });
+  getCreatorComments.mockResolvedValue({ comments: [{
+    id: 'one', author_name: 'Creator', text: 'Locked comment', created_at: '2026-10-17T20:00:00Z',
+  }] });
+  render(<MatchLive />);
+  await screen.findByText('Locked comment');
+  await waitFor(() => expect(getEditableCreatorComments).toHaveBeenCalled());
+  expect(screen.queryByRole('button', { name: 'Edit comment' })).not.toBeInTheDocument();
+});
 
 test('renders the backend canonical graph and refreshes it when SSE changes the match', async () => {
   const { rerender, unmount } = render(<MatchLive />);

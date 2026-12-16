@@ -574,6 +574,7 @@ async function syncCupFixturesByDate() {
 
 // Module-level variables for cron tasks (must be accessible by getCronStatus)
 let scheduledTasks = [];
+let stagingLiveSyncRun = null;
 
 function startCrons() {
   scheduledTasks = [];
@@ -592,10 +593,45 @@ function startCrons() {
   scheduledTasks.push(cron.schedule('* * * * *', cleanUpTweets));
   void cleanUpTweets();
 
+  if (process.env.STAGING_SOUTHAMPTON_LIVE_SYNC === 'true') {
+    const liveSync = async () => {
+      if (stagingLiveSyncRun) return;
+      stagingLiveSyncRun = runIfNotRunning('staging-southampton-live-sync', async () => {
+        try {
+          const result = await require('../services/stagingSouthamptonLiveSync').runLiveSync();
+          if (result?.matches) console.log(`[staging-live-sync] Checked ${result.matches} Southampton fixture(s) in the live window`);
+        } catch (error) {
+          const known = /^(Southampton live sync|STAGING_PRODUCTION_READ_URI|Invalid live sync time|Unexpected number|Invalid Southampton match ID|Duplicate staging match|Team mismatch)/;
+          console.error('[staging-live-sync] Southampton sync failed:', known.test(error.message || '') ? error.message : error.name);
+        }
+      });
+      try {
+        await stagingLiveSyncRun;
+      } finally {
+        stagingLiveSyncRun = null;
+      }
+    };
+    scheduledTasks.push(cron.schedule('*/2 * * * *', liveSync));
+    void liveSync();
+    console.log(`[staging-live-sync] Enabled; production read URI ${process.env.STAGING_PRODUCTION_READ_URI ? 'configured' : 'MISSING'}`);
+  } else if (/stag(e|ing)/i.test(`${process.env.RAILWAY_ENVIRONMENT_NAME || ''} ${process.env.NODE_ENV || ''}`)) {
+    console.log('[staging-live-sync] Disabled (set STAGING_SOUTHAMPTON_LIVE_SYNC=true to enable)');
+  }
+
   // Check if cron jobs should be enabled
   if (process.env.ENABLE_CRON !== 'true') {
     return;
   }
+
+  scheduledTasks.push(cron.schedule('* * * * *', async () => {
+    await runIfNotRunning('x-report-publication', async () => {
+      try {
+        await require('../services/xReportPublisher').processPendingReports();
+      } catch (error) {
+        console.error('[x-publishing] Publication worker failed:', error.message);
+      }
+    });
+  }));
 
   const catalogueTask = cron.schedule('10 */6 * * *', async () => {
     await runIfNotRunning('coverage-catalogue', async () => {
@@ -635,15 +671,6 @@ function startCrons() {
         liveMatches.forEach(match => {
           previousStates[match.match_id] = match.match_status?.state || match.match_status?.short_name;
         });
-        
-        // Collect reporter tweets WHILE these matches are live, so in-game commentary
-        // (not just post-match reactions) is available when the report is generated.
-        try {
-          const { collectTweetsForLiveMatches } = require('../services/liveTweetCollector');
-          await collectTweetsForLiveMatches(liveMatches);
-        } catch (tweetErr) {
-          console.error('[cron] live tweet collection failed', tweetErr?.message || tweetErr);
-        }
         
         // Perform live sync
         const { data } = await api.post('/api/sync/live-now', {}, { timeout: 45_000 });
@@ -1116,6 +1143,8 @@ async function stopCrons() {
       console.warn('[cron] Failed to stop a task', e?.message || e);
     }
   }
+  if (stagingLiveSyncRun) await stagingLiveSyncRun;
+  await require('../services/stagingSouthamptonLiveSync').closeLiveSync();
 }
 
 // Export cron status function for diagnostics
